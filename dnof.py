@@ -105,6 +105,7 @@ class DNOFLightning(pl.LightningModule):
 
 
 class DNOF(nn.Module):
+    # Full DNOF model
 
     def __init__(
         self,
@@ -133,6 +134,7 @@ class DNOF(nn.Module):
         self.use_feature_selection = use_feature_selection
         self.selection_rate = selection_rate
 
+        # Global context network g(x)
         self.global_guidance_net = GlobalGuidanceNet(
             input_dim=in_dim,
             a=gating_a,
@@ -141,6 +143,7 @@ class DNOF(nn.Module):
             hidden_layer_list=gating_hidden_layers or [max(32, in_dim // 2)],
         )
 
+        # N independently parameterized tree gating networks, one per tree
         self.feature_selectors = nn.ModuleList([
             FeatureSelector(
                 input_dim=in_dim,
@@ -152,6 +155,7 @@ class DNOF(nn.Module):
             ) for i in range(n_trees)
         ])
 
+        # Unified Oblique Decision Network
         self.uodn = UODN(
             in_dim=in_dim,
             out_dim=out_dim,
@@ -162,6 +166,7 @@ class DNOF(nn.Module):
             reg_hidden=reg_hidden,
         )
 
+        # Learnable ensemble weight logits, normalized by softmax at inference
         if ensemble_method == 'weighted':
             self.ensemble_logits = nn.Parameter(torch.ones(n_trees) / n_trees)
         else:
@@ -178,6 +183,7 @@ class DNOF(nn.Module):
         x = x.view(batch_size, -1)
 
         if self.use_feature_selection:
+            # Step 1: global context vector g(x).
             global_guidance = self.global_guidance_net.compute_global_guidance(x)
             self._update_global_feature_stats(global_guidance.detach())
         else:
@@ -186,17 +192,21 @@ class DNOF(nn.Module):
         tree_feature_masks = []
         tree_feature_scores = []
         for tree_idx, selector in enumerate(self.feature_selectors):
+            # Step 2: tree-specific feature scores and masks m_i(x).
             feature_mask, feature_scores = selector(x, global_guidance)
             tree_feature_masks.append(feature_mask)
             tree_feature_scores.append(feature_scores)
             self._update_tree_feature_stats(tree_idx, feature_scores.detach())
 
         if self.use_feature_selection:
+            # Step 3: masked per-tree inputs x_i = x * m_i.
             x_multi_tree = self._apply_tree_masks(x, tree_feature_masks)
         else:
             x_multi_tree = x.unsqueeze(1).repeat(1, self.n_trees, 1)
+        # Step 4: all trees evaluated by the shared UODN.
         tree_outputs = self.uodn(x_multi_tree)
 
+        # Step 5: adaptive aggregation of tree outputs.
         if self.ensemble_logits is not None:
             ensemble_weights = torch.softmax(self.ensemble_logits, dim=0)
             final_output = (tree_outputs * ensemble_weights.view(1, -1, 1)).sum(dim=1)
@@ -233,6 +243,7 @@ class DNOF(nn.Module):
 
 
 class GlobalGuidanceNet(nn.Module):
+    # MLP producing the global context vector g(x) that conditions every tree selector.
 
     def __init__(self, input_dim: int, a: float, noise_sigma: float,
                  activation: str, hidden_layer_list: list):
@@ -288,6 +299,7 @@ class FeatureSelector(nn.Module):
         return feature_mask, feature_scores
 
     def _create_feature_mask(self, feature_scores):
+        # Top-k hard masking
         feature_dim = feature_scores.shape[1]
 
         if self.selection_rate >= 1.0:
@@ -299,12 +311,14 @@ class FeatureSelector(nn.Module):
         mask.scatter_(1, topk_indices, 1.0)
 
         if self.training and self.noise_sigma > 0:
+            # Gaussian noise on masks during training only
             noise = torch.randn_like(mask) * self.noise_sigma
             mask = torch.clamp(mask + noise, 0, 1)
         return mask
 
 
 class UODN(nn.Module):
+    # Unified Oblique Decision Network: N oblique trees of height H share one linear split layer
 
     def __init__(self, in_dim: int, out_dim: int, is_regression: bool = False,
                  height: int = 6, n_trees: int = 10, wt_init: bool = True, reg_hidden: int = 0):
@@ -363,6 +377,8 @@ class UODN(nn.Module):
             self.regression_layer = nn.Linear(self.num_leaves * self.n_trees, 1)
 
     def forward(self, x_multi_tree):
+        # Shared oblique splits: ReLU+(Wx) and ReLU+(-Wx) give the 2M branch
+        # activations, and the fixed path matrix L maps branches to leaf scores.
         batch_size, n_trees, in_dim = x_multi_tree.shape
 
         x_flat = x_multi_tree.view(-1, in_dim)
@@ -383,6 +399,8 @@ class UODN(nn.Module):
 
 
 class MultiTreeMaxPool(nn.Module):
+    # Per-tree leaf-to-class aggregation: leaves sharing a class assignment are
+    # combined by max, following the tree output definition in the UODN subsection.
 
     def __init__(self, leaf_actions, n_trees, out_dim):
         super().__init__()
@@ -428,6 +446,7 @@ class MultiTreeMaxPool(nn.Module):
 
 
 class Sparser1(torch.autograd.Function):
+    # Straight-through top-1 leaf selection used in the regression branch.
 
     @staticmethod
     def forward(ctx, input):
